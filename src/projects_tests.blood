@@ -1,0 +1,138 @@
+/// Measures real projects, with the real `blood`.
+namespace bloodwork
+
+priv struct Seen { code: u8, out: str, err: str }
+
+/// Writes a project of one package, named `app`, and returns where it is.
+priv fn project(folder: std.r#test.TempDir, code: str, tests: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "${folder.path()}/app"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$root/package.blood", "Package { name: \"app\" }\n")?
+    std.sys.write_text("$root/a.blood", "namespace app\n\n$code")?
+    if tests != "" {
+        std.sys.write_text("$root/a_tests.blood", "namespace app\n\n$tests")?
+    }
+    root
+}
+
+priv fn measured(args: Vec<str>) -> Seen needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let options = try { cli.parse<Options>(args)? } catch {
+        cli.Usage { .. } => {
+            return Seen { code: 99, out: "", err: "wrong usage" }
+        }
+    }
+    let code = run(options)
+    Seen { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+}
+
+test "the sample misses exactly the lines marked miss" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = "${folder.path()}/sample"
+        copy_folder("tests/sample", root)?
+        let before = std.sys.Fs.read_text("$root/shapes.blood")?
+        let lcov = "${folder.path()}/lcov.info"
+        let badge = "${folder.path()}/badge.json"
+        let seen = measured(["--root", root.clone(), "--lcov", lcov.clone(), "--badge", badge.clone(), "--fail-under", "99"])
+
+        let want: Vec<u64> = []
+        let line: u64 = 0
+        for text in before.split("\n") {
+            line += 1
+            if text.ends_with("// miss") {
+                want.push(line)
+            }
+        }
+        let got: Vec<u64> = []
+        for text in std.sys.Fs.read_text(lcov)?.split("\n") {
+            if text.starts_with("DA:") && text.ends_with(",0") {
+                got.push(std.num.parse_u64(text[3..text.len() - 2]) ?? 0)
+            }
+        }
+        assert got == want
+        assert seen.code == 1 // under 99%
+        assert seen.err.contains("71.7% is under the required 99")
+        assert seen.err.contains("simulated time only moves without markers` passes")
+        assert seen.err.contains("2 tests passed")
+        assert std.sys.Fs.read_text(badge)?.contains("\"71.7%\"")
+        assert std.sys.Fs.read_text("$root/shapes.blood")? == before
+    }
+}
+
+test "a marker that the compiler refuses is left out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let code = "fn dbg(text: str) -> u64 { text.len() }\n\npub fn size() -> u64 {\n    dbg(\"four\")\n}\n"
+        let root = project(folder, code, "test \"size is four\" {\n    assert size() == 4\n}\n")?
+        let seen = measured(["--root", root])
+        assert seen.code == 0
+        assert seen.err.contains("2 of 2 places could not be measured")
+    }
+}
+
+test "functions that constants call are left out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let code = "pub fn twice(n: u64) -> u64 {\n    double(n)\n}\n\nfn double(n: u64) -> u64 {\n    n * 2\n}\n\nconst FOUR: u64 = twice(2)\n\npub fn four() -> u64 {\n    FOUR\n}\n"
+        let root = project(folder, code, "test \"four is four\" {\n    assert four() == 4\n}\n")?
+        let seen = measured(["--root", root])
+        assert seen.code == 0
+        assert seen.err.contains("2 of 3 places could not be measured")
+        assert !seen.err.contains("undercounted")
+        assert seen.out.contains("100.0%")
+    }
+}
+
+test "a busy loop does not hide what a test runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let code = "pub fn sum(n: u64) -> u64 {\n    let total: u64 = 0\n    for i in 0..n {\n        total += i % 2\n    }\n    if total == 7 {\n        return 0\n    }\n    total\n}\n"
+        let root = project(folder, code, "test \"adds up\" {\n    assert sum(20000000) == 10000000\n}\n")?
+        let seen = measured(["--root", root])
+        assert seen.code == 0
+        assert seen.err.contains("1 tests were stopped by what their markers print")
+        assert !seen.err.contains("undercounted")
+        let table = seen.out.split("\n")
+        assert table[1].ends_with("  9")
+    }
+}
+
+test "a failing test is reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = project(folder, "pub fn one() -> u64 { 1 }\n", "test \"wrong\" {\n    assert one() == 2\n}\n")?
+        let seen = measured(["--root", root])
+        assert seen.code == 2
+        assert seen.err.contains("app.wrong: failed")
+    }
+}
+
+test "code that does not compile is reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = project(folder, "pub fn one() -> u64 { nope }\n", "")?
+        let seen = measured(["--root", root])
+        assert seen.code == 2
+        assert seen.err.contains("does not pass `blood check`")
+    }
+}
+
+test "a folder that is not a project, a path outside it, and links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        assert measured(["--root", folder.path()]).code == 2
+        let root = project(folder, "pub fn one() -> u64 { 1 }\n", "")?
+        assert measured(["--root", root.clone(), ".."]).err.contains(".. is outside")
+        std.sys.Fs.symlink("a.blood", "$root/link.blood")?
+        copy_folder(root, "${folder.path()}/copy")?
+        assert std.sys.Fs.read_link("${folder.path()}/copy/link.blood")? == "a.blood"
+        assert sources(std.sys.Fs.resolve(root)?, ["."], [])? == ["a.blood"]
+    }
+}

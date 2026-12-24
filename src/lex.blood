@@ -1,0 +1,231 @@
+/// Splits Blood source into tokens. It knows just enough to never mistake text for code.
+namespace bloodwork
+
+/// Stands for "no such token" and "no such position".
+pub const NONE: u64 = 18_446_744_073_709_551_615
+
+/// One word, string or operator. `at` and `end` are byte positions in the source.
+pub struct Token {
+    pub text: str
+    pub at: u64
+    pub end: u64
+    pub line: u64
+    /// True for the first token on its line.
+    pub fresh: bool
+    /// For a bracket, the index of the token that closes or opens it.
+    pub mate: u64 = NONE
+}
+
+/// Why a file cannot be read.
+pub struct Unreadable { why: str }
+
+// Longest first, where one starts with another.
+const OPERATORS: [str; 21] = [
+    "<<=", ">>=", "..=", "=>", "->", "??", "&&", "||", "==", "!=", "<=", ">=",
+    "..", "-=", "+=", "*=", "/=", "%=", "|=", "&=", "^=",
+]
+
+/// The tokens of `src`. Fails when a bracket or a string is never closed.
+pub fn lex(src: str) -> Vec<Token> fails { Unreadable } {
+    let tokens: Vec<Token> = []
+    let open: Vec<u64> = []
+    let line: u64 = 1
+    let fresh = true
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '\n' {
+            line += 1
+            fresh = true
+            i += 1
+            continue
+        }
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if starts_at(src, i, "//") {
+            i = std.text.find_from(src, "\n", i) ?? src.len()
+            continue
+        }
+        let end = token_end(src, i) ?? {
+            fail Unreadable { why: "line $line: this text is never closed" }
+        }
+        let token = Token { text: src[i..end].clone(), at: i, end, line, fresh }
+        let here = tokens.len()
+        if token.text == "(" || token.text == "[" || token.text == "{" {
+            open.push(here)
+        } else if token.text == ")" || token.text == "]" || token.text == "}" {
+            let mate = open.pop() ?? NONE
+            if mate != NONE {
+                tokens[mate].mate = here
+                token.mate = mate
+            }
+        }
+        tokens.push(move token)
+        for k in i..end {
+            if src.byte(k) == '\n' {
+                line += 1
+            }
+        }
+        fresh = false
+        i = end
+    }
+    if open.len() > 0 {
+        let last = open[open.len() - 1]
+        fail Unreadable { why: "line ${tokens[last].line}: `${tokens[last].text}` is never closed" }
+    }
+    tokens
+}
+
+/// Where the token that starts at `i` ends, or None when it is text that never does.
+priv fn token_end(src: str, i: u64) -> Option<u64> {
+    let c = src.byte(i)
+    if c == 'r' {
+        let quote = i + 1
+        while byte_at(src, quote) == '#' {
+            quote += 1
+        }
+        if byte_at(src, quote) == '"' {
+            return raw_end(src, quote, quote - i - 1)
+        }
+        if quote == i + 2 && is_letter(byte_at(src, quote)) {
+            return .Some(word_end(src, quote)) // `r#loop`, a name that is also a keyword
+        }
+    }
+    if c == '"' {
+        return string_end(src, i)
+    }
+    if c == 'b' && byte_at(src, i + 1) == '"' {
+        return string_end(src, i + 1)
+    }
+    if c == '\'' {
+        return char_end(src, i)
+    }
+    if is_word(c) {
+        return .Some(word_end(src, i))
+    }
+    for operator in OPERATORS {
+        if starts_at(src, i, operator) {
+            return .Some(i + operator.len())
+        }
+    }
+    .Some(i + 1)
+}
+
+/// The end of `r##"..."##`, whose quote is at `quote` after `hashes` hashes.
+priv fn raw_end(src: str, quote: u64, hashes: u64) -> Option<u64> {
+    let i = quote + 1
+    while i < src.len() {
+        if src.byte(i) == '"' {
+            let k: u64 = 0
+            while k < hashes && byte_at(src, i + 1 + k) == '#' {
+                k += 1
+            }
+            if k == hashes {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The end of the string whose first quote is at `start`, with the code in its `${..}` holes.
+pub fn string_end(src: str, start: u64) -> Option<u64> {
+    let quote = if starts_at(src, start, "\"\"\"") { "\"\"\"" } else { "\"" }
+    let i = start + quote.len()
+    while i < src.len() {
+        if src.byte(i) == '\\' {
+            i += 2
+        } else if starts_at(src, i, "$$$${") {
+            i += 2
+        } else if starts_at(src, i, "$${") {
+            i = hole_end(src, i + 2)?
+        } else if starts_at(src, i, quote) {
+            return .Some(i + quote.len())
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// The end of a `${..}` hole whose code starts at `start`.
+priv fn hole_end(src: str, start: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let i = start
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '"' {
+            i = string_end(src, i)?
+            continue
+        }
+        if c == '\'' {
+            i = char_end(src, i)?
+            continue
+        }
+        i += 1
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// The end of a character such as `'x'`, `'\''` or `'\n'`.
+priv fn char_end(src: str, start: u64) -> Option<u64> {
+    let i = if byte_at(src, start + 1) == '\\' { start + 3 } else { start + 2 }
+    while i < src.len() {
+        if src.byte(i) == '\'' {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn word_end(src: str, start: u64) -> u64 {
+    let i = start
+    while is_word(byte_at(src, i)) {
+        i += 1
+    }
+    i
+}
+
+/// The byte at `i`, or 0 past the end.
+pub fn byte_at(src: str, i: u64) -> u8 {
+    if i < src.len() { src.byte(i) } else { 0 }
+}
+
+/// True when `part` is in `src` at `i`.
+pub fn starts_at(src: str, i: u64, part: str) -> bool {
+    for k in 0..part.len() {
+        if byte_at(src, i + k) != part.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_space(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// A letter, `_`, or part of a letter outside ASCII.
+priv fn is_letter(c: u8) -> bool {
+    c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128
+}
+
+pub fn is_word(c: u8) -> bool {
+    is_letter(c) || is_digit(c)
+}

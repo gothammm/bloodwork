@@ -1,0 +1,170 @@
+/// Turns hits into the table, the LCOV report and the badge.
+namespace bloodwork
+
+@derive(Copy)
+pub struct LineHits { pub line: u64, pub hits: u64 }
+
+pub struct FileReport { pub path: str, pub lines: Vec<LineHits> }
+
+/// Covered lines out of all of them.
+@derive(Copy)
+pub struct Tally { pub covered: u64 = 0, pub total: u64 = 0 }
+
+/// Tenths of a percent, rounded down, so that 100 always means every line.
+pub fn Tally.tenths(t: Tally) -> u64 {
+    if t.total == 0 { 1000 } else { 1000 * t.covered / t.total }
+}
+
+/// `97.4`, for 974 tenths.
+pub fn decimal(tenths: u64) -> str {
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Hits per line, in order. A line where several places start counts only when all of them ran.
+pub fn line_hits(markers: Vec<Marker>) -> Vec<LineHits> {
+    let starts: Map<u64, u64> = Map.new()
+    let hits: Map<u64, u64> = Map.new()
+    for m in markers {
+        if !m.live {
+            continue
+        }
+        let least = starts.lookup(m.line) ?? m.hits
+        starts.insert(m.line, std.num.min(least, m.hits))
+        for line in m.lines {
+            let most = hits.lookup(line) ?? 0
+            hits.insert(line, std.num.max(most, m.hits))
+        }
+    }
+    for line in starts.keys() {
+        hits.insert(line, starts.lookup(line) ?? 0)
+    }
+    let out: Vec<LineHits> = []
+    for line in hits.keys() {
+        out.push(LineHits { line, hits: hits.lookup(line) ?? 0 })
+    }
+    out.sort_by({ a, b => a.line.cmp(b.line) })
+    out
+}
+
+pub fn FileReport.tally(report: FileReport) -> Tally {
+    let covered: u64 = 0
+    for each in report.lines {
+        if each.hits > 0 {
+            covered += 1
+        }
+    }
+    Tally { covered, total: report.lines.len() }
+}
+
+pub fn total(reports: Vec<FileReport>) -> Tally {
+    let sum = Tally {}
+    for report in reports {
+        let one = report.tally()
+        sum = Tally { covered: sum.covered + one.covered, total: sum.total + one.total }
+    }
+    sum
+}
+
+/// `23, 38-39` for the lines that nothing ran.
+pub fn FileReport.missed(report: FileReport) -> str {
+    let out = ""
+    let first: u64 = 0
+    let last: u64 = 0
+    for each in report.lines {
+        if each.hits > 0 {
+            continue
+        }
+        if last > 0 && each.line == last + 1 {
+            last = each.line
+            continue
+        }
+        push_range(mut out, first, last)
+        first = each.line
+        last = each.line
+    }
+    push_range(mut out, first, last)
+    out
+}
+
+priv fn push_range(mut out: str, first: u64, last: u64) {
+    if last == 0 {
+        return
+    }
+    if out.len() > 0 {
+        out.push(", ")
+    }
+    out.push(if first == last { "$first" } else { "$first-$last" })
+}
+
+pub fn table(reports: Vec<FileReport>) -> str {
+    let width = "total".len()
+    for report in reports {
+        if report.lines.len() > 0 {
+            width = std.num.max(width, report.path.len())
+        }
+    }
+    let out = "${right("file", width)}  lines  covered  missed lines\n"
+    for report in reports {
+        if report.lines.len() > 0 {
+            push_row(mut out, right(report.path, width), report.tally(), report.missed())
+        }
+    }
+    push_row(mut out, right("total", width), total(reports), "")
+    out
+}
+
+priv fn push_row(mut out: str, name: str, tally: Tally, missed: str) {
+    out.push("$name  ${left("${tally.total}", 5)}  ${left(decimal(tally.tenths()), 6)}%")
+    if missed.len() > 0 {
+        out.push("  $missed")
+    }
+    out.push("\n")
+}
+
+/// `text` with spaces after it, up to `width`.
+priv fn right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// `text` with spaces before it, up to `width`.
+priv fn left(text: str, width: u64) -> str {
+    let out = ""
+    while out.len() + text.len() < width {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+/// A report that editors and coverage services read.
+pub fn lcov(reports: Vec<FileReport>) -> str {
+    let out = ""
+    for report in reports {
+        out.push("TN:\nSF:${report.path}\n")
+        for each in report.lines {
+            out.push("DA:${each.line},${each.hits}\n")
+        }
+        let tally = report.tally()
+        out.push("LF:${tally.total}\nLH:${tally.covered}\nend_of_record\n")
+    }
+    out
+}
+
+/// A file that shields.io draws a badge from.
+pub fn badge(tenths: u64) -> str {
+    let color = if tenths >= 900 {
+        "brightgreen"
+    } else if tenths >= 750 {
+        "green"
+    } else if tenths >= 600 {
+        "yellow"
+    } else {
+        "red"
+    }
+    let message = if tenths % 10 == 0 { "${tenths / 10}" } else { decimal(tenths) }
+    "{\"schemaVersion\": 1, \"label\": \"coverage\", \"message\": \"$message%\", \"color\": \"$color\"}\n"
+}

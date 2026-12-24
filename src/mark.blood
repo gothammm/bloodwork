@@ -1,0 +1,216 @@
+/// Writes markers into a copy of the source, and reads their numbers back from what it prints.
+namespace bloodwork
+
+/// Marker numbers start here, so that a project's own `dbg` output is not mistaken for one.
+pub const BASE: u64 = 770_000_000_000
+
+/// One file that is being measured.
+pub struct File {
+    /// Relative to the project.
+    pub path: str
+    pub src: str
+    pub reading: Reading
+    /// Marker `m` of this file prints `BASE + first_id + m`.
+    pub first_id: u64
+}
+
+priv struct Edit { at: u64, closes: bool, text: str }
+
+/// The source with its markers in place. They never add lines, so positions stay the same.
+pub fn File.marked(file: File) -> str {
+    let edits: Vec<Edit> = []
+    for m in 0..file.reading.markers.len() {
+        let marker = file.reading.markers[m]
+        if !marker.live || !marker.placed {
+            continue
+        }
+        let call = "dbg(${BASE + file.first_id + m}u64); "
+        if marker.close == NONE {
+            edits.push(Edit { at: marker.at, closes: false, text: call })
+        } else {
+            edits.push(Edit { at: marker.at, closes: false, text: "{ $call" })
+            edits.push(Edit { at: marker.close, closes: true, text: " }" })
+        }
+    }
+    // Where one arm ends and another place starts, the brace comes first.
+    edits.sort_by({ a, b => (a.at * 2 + if a.closes { 0 } else { 1 }).cmp(b.at * 2 + if b.closes { 0 } else { 1 }) })
+    let out = std.bytes.Bytes.with_capacity(file.src.len() + edits.len() * 28)
+    let at: u64 = 0
+    for edit in edits {
+        out.push_str(file.src[at..edit.at])
+        out.push_str(edit.text)
+        at = edit.at
+    }
+    out.push_str(file.src[at..file.src.len()])
+    out.into_str_lossy()
+}
+
+/// Leaves out what `const` values run, directly or not, and returns how many places that is.
+///
+/// The compiler works constants out itself, and it cannot print. `blood check` does not notice.
+/// This goes by name alone, so a function that shares its name with one of these is left out too.
+pub fn drop_constants(mut files: Vec<File>) -> u64 {
+    let names: Vec<str> = []
+    for file in files {
+        add_new(mut names, file.reading.constants)
+    }
+    let dropped: u64 = 0
+    let next: u64 = 0
+    while next < names.len() {
+        let name = names[next].clone()
+        next += 1
+        for f in 0..files.len() {
+            for k in 0..files[f].reading.functions.len() {
+                if files[f].reading.functions[k].name != name {
+                    continue
+                }
+                add_new(mut names, files[f].reading.functions[k].calls)
+                for m in files[f].reading.functions[k].first..files[f].reading.functions[k].last {
+                    if files[f].reading.markers[m].live {
+                        files[f].reading.markers[m].live = false
+                        dropped += 1
+                    }
+                }
+            }
+        }
+    }
+    dropped
+}
+
+priv fn add_new(mut names: Vec<str>, more: Vec<str>) {
+    for name in more {
+        if !names.contains(name) {
+            names.push(name.clone())
+        }
+    }
+}
+
+/// Leaves out the markers that an error on `line` of `path` is about, and returns how many.
+pub fn drop_refused(mut files: Vec<File>, path: str, line: u64) -> u64 {
+    let dropped: u64 = 0
+    for f in 0..files.len() {
+        if files[f].path != path {
+            continue
+        }
+        let above = NONE
+        for m in 0..files[f].reading.markers.len() {
+            if !files[f].reading.markers[m].live {
+                continue
+            }
+            if files[f].reading.markers[m].line <= line {
+                above = m
+            }
+            if files[f].reading.markers[m].line == line || files[f].reading.markers[m].lines.contains(line) {
+                files[f].reading.markers[m].live = false
+                dropped += 1
+            }
+        }
+        if dropped == 0 && above != NONE {
+            // The error is about the whole function: give up on the closest marker above.
+            files[f].reading.markers[above].live = false
+            dropped = 1
+        }
+    }
+    dropped
+}
+
+pub struct Place { path: str, line: u64 }
+
+/// The places that `blood check` complains about: ` --> core/web.blood:12:5` or ` at core/web.blood:12`.
+pub fn places(output: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for i in 0..output.len() {
+        let start = if starts_at(output, i, "--> ") {
+            i + 4
+        } else if starts_at(output, i, "at ") && (i == 0 || !is_word(output.byte(i - 1))) {
+            i + 3
+        } else {
+            continue
+        }
+        let end = start
+        while end < output.len() && output.byte(end) != ':' && !is_space(output.byte(end)) {
+            end += 1
+        }
+        let path: view str = output[start..end]
+        if byte_at(output, end) != ':' || !path.ends_with(".blood") {
+            continue
+        }
+        let digits = end + 1
+        while is_digit(byte_at(output, digits)) {
+            digits += 1
+        }
+        let line = std.num.parse_u64(output[end + 1..digits]) ?? 0
+        if line > 0 && !out.any({ p => p.line == line && p.path == path }) {
+            out.push(Place { path: path.to_owned(), line })
+        }
+    }
+    out
+}
+
+/// Counts the markers that ran, from what a test printed.
+pub fn count_hits(mut files: Vec<File>, output: str) {
+    let i: u64 = 0
+    while i < output.len() {
+        if !is_word(output.byte(i)) {
+            i += 1
+            continue
+        }
+        let end = i
+        while is_word(byte_at(output, end)) {
+            end += 1
+        }
+        if end - i == 12 {
+            let number = std.num.parse_u64(output[i..end]) ?? 0
+            if number >= BASE {
+                hit(mut files, number - BASE)
+            }
+        }
+        i = end
+    }
+}
+
+/// Counts one run of a marker.
+pub fn hit(mut files: Vec<File>, id: u64) {
+    for f in 0..files.len() {
+        if id >= files[f].first_id && id < files[f].first_id + files[f].reading.markers.len() {
+            files[f].reading.markers[id - files[f].first_id].hits += 1
+            return
+        }
+    }
+}
+
+/// The markers that no test has run yet, by number.
+pub fn unseen(files: Vec<File>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for file in files {
+        for m in 0..file.reading.markers.len() {
+            if file.reading.markers[m].live && file.reading.markers[m].hits == 0 {
+                out.push(file.first_id + m)
+            }
+        }
+    }
+    out
+}
+
+/// Places every marker again.
+pub fn place_all(mut files: Vec<File>) {
+    for f in 0..files.len() {
+        for m in 0..files[f].reading.markers.len() {
+            files[f].reading.markers[m].placed = true
+        }
+    }
+}
+
+/// Places only the markers in `ids`, which is in order.
+pub fn place(mut files: Vec<File>, ids: Vec<u64>) {
+    let next: u64 = 0
+    for f in 0..files.len() {
+        for m in 0..files[f].reading.markers.len() {
+            let wanted = next < ids.len() && ids[next] == files[f].first_id + m
+            files[f].reading.markers[m].placed = wanted
+            if wanted {
+                next += 1
+            }
+        }
+    }
+}

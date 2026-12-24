@@ -1,0 +1,163 @@
+/// The command line.
+namespace bloodwork
+
+/// Measure which lines of a Blood project its tests run.
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(positional: true, help: "Files or folders to measure (default: everything)")
+    pub paths: Vec<str>
+    @cli.Command(default: ".", help: "The project: the folder with workspace.blood or package.blood")
+    pub root: str
+    @cli.Command(long: "test", help: "Run only this `blood test` target (repeatable)")
+    pub tests: Vec<str>
+    @cli.Command(help: "Leave out files such as 'core/bench.blood' (repeatable)")
+    pub exclude: Vec<str>
+    @cli.Command(help: "Write an LCOV report to this file")
+    pub lcov: Option<str>
+    @cli.Command(help: "Write a shields.io endpoint file")
+    pub badge: Option<str>
+    @cli.Command(help: "Exit with 1 when total coverage is lower than this percentage")
+    pub fail_under: Option<f64>
+    @cli.Command(help: "Keep the marked copy and print where it is")
+    pub keep: bool
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli.run_as<Options>("bloodwork", "0.2.0") { options => run(options) }
+}
+
+/// Measures the project and returns the exit status: 0, 1 when under the limit, or 2 on failure.
+priv fn run(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let temp = new_folder() catch {
+        Failed { why } => {
+            say(why)
+            return 2
+        }
+    }
+    defer discard(temp, options.keep)
+    measure(options, temp) catch {
+        Failed { why } => {
+            say(why)
+            2
+        }
+    }
+}
+
+/// A new folder of our own among the temporary ones.
+priv fn new_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let base = std.path.join(std.sys.temp_dir(), "bloodwork-${std.sys.Process.pid()}")
+    for i in 0..1000 {
+        let path = "$base-$i"
+        let made = try std.sys.Fs.create_dir_mode(path, 0o700)
+        match made {
+            .Ok(_) => {
+                return path
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    break
+                }
+            }
+        }
+    }
+    fail Failed { why: "cannot make a temporary folder at $base" }
+}
+
+priv fn discard(temp: str, keep: bool) needs { std.sys.Fs } {
+    if !keep {
+        std.sys.Fs.remove_tree(temp) ?? ()
+    }
+}
+
+priv fn measure(options: Options, temp: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let root = std.sys.Fs.resolve(options.root) catch {
+        std.sys.IoError { .. } => {
+            fail Failed { why: "no such folder: ${options.root}" }
+        }
+    }
+    if !(std.sys.Fs.exists("$root/workspace.blood") ?? false) && !(std.sys.Fs.exists("$root/package.blood") ?? false) {
+        fail Failed { why: "$root has no workspace.blood or package.blood" }
+    }
+    let files = open(root, options)?
+    let places: u64 = 0
+    for file in files {
+        places += file.reading.markers.len()
+    }
+    if places == 0 {
+        fail Failed { why: "found no functions to measure" }
+    }
+    let work = "$temp/${std.path.file_name(root) ?? "project"}"
+    let dropped = drop_constants(mut files)
+    copy_project(root, work)?
+    dropped += settle(work, mut files)?
+    let outcome = run_tests(work, mut files, options.tests)?
+
+    let reports: Vec<FileReport> = []
+    for file in files {
+        reports.push(FileReport { path: file.path.clone(), lines: line_hits(file.reading.markers) })
+    }
+    let tenths = total(reports).tenths()
+    std.sys.Stdio.write_out(table(reports)) ?? ()
+    if dropped > 0 {
+        say("$dropped of $places places could not be measured and are left out")
+    }
+    if options.lcov is .Some(path) {
+        save(path, lcov(reports))?
+    }
+    if options.badge is .Some(path) {
+        save(path, badge(tenths))?
+    }
+    if options.keep {
+        write_all(work, files, true)? // a second run may have put the original back
+        say("marked copy: $work")
+    }
+    for name in outcome.disturbed {
+        say("note: `$name` passes, but stops early with markers in place, so what it covers may be undercounted")
+    }
+    if outcome.failures.len() > 0 {
+        let why = "${outcome.failures.len()} tests failed:"
+        for i in 0..std.num.min(outcome.failures.len(), 20) {
+            why.push("\n  ${outcome.failures[i]}")
+        }
+        fail Failed { why }
+    }
+    say("${outcome.passed + outcome.disturbed.len()} tests passed")
+    if options.fail_under is .Some(limit) && tenths.to_f64() < limit * 10.0 {
+        say("${decimal(tenths)}% is under the required $limit%")
+        return 1
+    }
+    0
+}
+
+/// Reads every file to measure, and numbers its markers.
+priv fn open(root: str, options: Options) -> Vec<File> needs { std.sys.Fs } fails { Failed } {
+    let paths: Vec<str> = if options.paths.len() == 0 { ["."] } else { options.paths.clone() }
+    let files: Vec<File> = []
+    let next: u64 = 0
+    for path in sources(root, paths, options.exclude)? {
+        let src = std.sys.Fs.read_text("$root/$path") catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                fail Failed { why: "cannot read $path" }
+            }
+        }
+        let reading = read(src) catch {
+            Unreadable { why } => {
+                fail Failed { why: "cannot read $path: $why" }
+            }
+        }
+        let count = reading.markers.len()
+        if count > 0 {
+            files.push(File { path: path.clone(), src, reading, first_id: next })
+            next += count
+        }
+    }
+    files
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => {
+            fail Failed { why: "cannot write $path" }
+        }
+    }
+}

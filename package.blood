@@ -1,0 +1,7 @@
+/// Bloodwork: test coverage for the Blood language, written in it.
+Package {
+    name: "bloodwork"
+    version: "0.2.0"
+    entry: "bloodwork.main"
+    src: "src"
+}

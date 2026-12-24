@@ -1,7 +1,4 @@
-__pycache__/
+/bloodwork
 .blood/
 .DS_Store
 *.info
-dist/
-build/
-*.egg-info/

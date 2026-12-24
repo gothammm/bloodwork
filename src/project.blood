@@ -1,0 +1,145 @@
+/// The project on disk: which files to measure, and the copy that is marked and run.
+namespace bloodwork
+
+/// Why a project cannot be measured, or did not pass.
+pub struct Failed { pub why: str }
+
+const SKIPPED: [str; 5] = [".git", ".blood", ".claude", "node_modules", "target"]
+
+/// The files to measure under `paths`, relative to `root` and in order, without tests.
+pub fn sources(root: str, paths: Vec<str>, exclude: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let found: Vec<str> = []
+    for path in paths {
+        let base = std.sys.Fs.resolve(std.path.join(root, path)) catch {
+            std.sys.IoError { .. } => {
+                fail Failed { why: "no such path: $path" }
+            }
+        }
+        if base != root && !base.starts_with("$root/") {
+            fail Failed { why: "$path is outside $root" }
+        }
+        let inside = if base == root { "" } else { base[root.len() + 1..base.len()].clone() }
+        let stat = std.sys.Fs.stat(base) catch { e => { fail unreadable(base, e) } }
+        if stat.kind is .Dir {
+            walk(root, inside, mut found)?
+        } else {
+            found.push(inside)
+        }
+    }
+    let chosen: Vec<str> = []
+    for path in found {
+        if is_source(path) && !chosen.contains(path) && !exclude.any({ pattern => matches(path, pattern) }) {
+            chosen.push(path.clone())
+        }
+    }
+    chosen
+}
+
+priv fn unreadable(path: str, error: std.sys.IoError) -> Failed {
+    Failed { why: "cannot read $path: ${std.text.show(error.kind)}" }
+}
+
+/// Adds every `.blood` file under `inside`. Links are left alone: they may lead out of the project.
+priv fn walk(root: str, inside: str, mut found: Vec<str>) needs { std.sys.Fs } fails { Failed } {
+    let folder = if inside == "" { root.clone() } else { "$root/$inside" }
+    let entries = std.sys.Fs.list(folder) catch { e => { fail unreadable(folder, e) } }
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    for entry in entries {
+        let path = if inside == "" { entry.name.clone() } else { "$inside/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                walk(root, path, mut found)?
+            }
+            .File => {
+                if path.ends_with(".blood") {
+                    found.push(path)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// False for tests, manifests, and anything in a folder that is never measured.
+pub fn is_source(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if skipped(part) {
+            return false
+        }
+    }
+    let name = parts[parts.len() - 1]
+    name != "package.blood" && name != "workspace.blood" && !name.ends_with("_test.blood") && !name.ends_with("_tests.blood")
+}
+
+priv fn skipped(name: str) -> bool {
+    for each in SKIPPED {
+        if each == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `pattern` matches the end of `path`, folder by folder: `bench.blood`, `core/*.blood`.
+pub fn matches(path: str, pattern: str) -> bool {
+    let have = path.split("/")
+    let want = pattern.split("/")
+    if want.len() > have.len() {
+        return false
+    }
+    let skip = have.len() - want.len()
+    for i in 0..want.len() {
+        if !fits(have[skip + i], want[i], 0, 0) {
+            return false
+        }
+    }
+    true
+}
+
+/// `*` stands for any run of characters, and `?` for one of them.
+priv fn fits(name: str, pattern: str, n: u64, p: u64) -> bool {
+    if p == pattern.len() {
+        return n == name.len()
+    }
+    if pattern.byte(p) == '*' {
+        return fits(name, pattern, n, p + 1) || (n < name.len() && fits(name, pattern, n + 1, p))
+    }
+    n < name.len() && (pattern.byte(p) == '?' || pattern.byte(p) == name.byte(n)) && fits(name, pattern, n + 1, p + 1)
+}
+
+/// Copies a folder, without what is never measured. Links stay links.
+pub fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if skipped(entry.name) {
+            continue
+        }
+        let source = "$from/${entry.name}"
+        let target = "$to/${entry.name}"
+        match entry.kind {
+            .Dir => {
+                copy_folder(source, target)?
+            }
+            .File => {
+                std.sys.Fs.copy_file(source, target)?
+            }
+            .Symlink => {
+                std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, target)?
+            }
+            .Other => {} // a socket or a pipe, which no build needs
+        }
+    }
+}
+
+/// Writes every file into the copy at `work`, with or without its markers.
+pub fn write_all(work: str, files: Vec<File>, marked: bool) needs { std.sys.Fs } fails { Failed } {
+    for file in files {
+        let text = if marked { file.marked() } else { file.src.clone() }
+        std.sys.write_text("$work/${file.path}", text) catch {
+            std.sys.IoError { .. } => {
+                fail Failed { why: "cannot write $work/${file.path}" }
+            }
+        }
+    }
+}

@@ -1,0 +1,327 @@
+/// Finds the stretches of a file that run as a unit, and gives each one a marker.
+namespace bloodwork
+
+/// A stretch of code that runs as a unit.
+pub struct Marker {
+    /// Where the marker goes, as a byte position.
+    pub at: u64
+    pub line: u64
+    /// For a `match` arm, where the braces around it must close.
+    pub close: u64 = NONE
+    /// The source lines it accounts for.
+    pub lines: Vec<u64> = []
+    pub hits: u64 = 0
+    /// False once it turns out that this place cannot be measured.
+    pub live: bool = true
+    /// False while a round of tests runs without it.
+    pub placed: bool = true
+}
+
+pub struct Function {
+    pub name: str
+    /// Its markers are `first..last`.
+    pub first: u64
+    pub last: u64
+    /// The names it calls.
+    pub calls: Vec<str>
+}
+
+/// What there is to measure in one file.
+pub struct Reading {
+    pub markers: Vec<Marker> = []
+    pub functions: Vec<Function> = []
+    /// The names that `const` values call.
+    pub constants: Vec<str> = []
+}
+
+// A statement that contains one of these may not reach the next one.
+const SPLITS: [str; 6] = ["?", "{", "return", "fail", "break", "continue"]
+// A line continues the one before it when that ends in one of these, or it starts with one of those.
+const JOINS_NEXT: [str; 38] = [
+    "=", "=>", "->", ",", "(", "[", "&&", "||", "??", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">=",
+    "&", "|", "^", ":", ".", "in", "is", "move", "mut", "return", "fail", "try", "if", "match", "while", "for",
+    "+=", "-=", "*=",
+]
+const JOINS_PREVIOUS: [str; 19] = [
+    "&&", "||", "??", "+", "*", "/", "%", "==", "!=", "<=", ">=", "=", "=>", "is", "else", "catch",
+    ")", "]", ",",
+]
+const ROWS: [str; 3] = ["needs", "fails", "from"]
+const DEFINITIONS: [str; 9] = ["fn", "pub", "priv", "test", "struct", "enum", "@", "const", "namespace"]
+const HEADERS: [str; 5] = ["if", "while", "for", "match", "loop"]
+const BEFORE_BLOCKS: [str; 14] = [
+    "else", "try", "defer", "errdefer", "scope", "fork", "=>", "=", "(", ",", "}", ")", "??", "|",
+]
+const NOT_OWNED: [str; 6] = ["}", ")", "]", "{", "else", ","]
+
+/// Everything there is to measure in `src`.
+pub fn read(src: str) -> Reading fails { Unreadable } {
+    let tokens = lex(src)?
+    let found = Reading {}
+    items(tokens, 0, tokens.len(), mut found)
+    found
+}
+
+/// The text of token `i`, or nothing outside the file.
+priv fn text(t: [Token], i: u64) -> view str {
+    if i < t.len() { t[i].text } else { "" }
+}
+
+/// The text of the token before `i`.
+priv fn before(t: [Token], i: u64) -> view str {
+    if i == 0 { "" } else { text(t, i - 1) }
+}
+
+/// The token after `i`, past the whole of what it opens.
+priv fn after(t: [Token], i: u64) -> u64 {
+    let mate = t[i].mate
+    if mate != NONE && mate > i { mate + 1 } else { i + 1 }
+}
+
+priv fn among(word: str, words: [str]) -> bool {
+    for each in words {
+        if each == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_capital(word: str) -> bool {
+    let c = byte_at(word, 0)
+    c >= 'A' && c <= 'Z'
+}
+
+/// True when token `i` starts a statement, in a run of them that starts at `first`.
+priv fn starts_statement(t: [Token], i: u64, first: u64) -> bool {
+    if i == first {
+        return true
+    }
+    let last = before(t, i)
+    if last == ";" {
+        return true
+    }
+    let word = text(t, i)
+    if !t[i].fresh || among(last, JOINS_NEXT) || among(word, JOINS_PREVIOUS) {
+        return false
+    }
+    if word == "." {
+        // `.with_header(..)` continues a chain; `.Ok(..)` is a new value.
+        return is_capital(text(t, i + 1))
+    }
+    if word == "-" || word == "|" {
+        // Blood reads `- x` as subtraction and `-x` as a new statement.
+        return i + 1 < t.len() && t[i + 1].at == t[i].end
+    }
+    true
+}
+
+/// Definitions: finds function bodies, steps into containers, and leaves tests alone.
+priv fn items(t: [Token], start: u64, end: u64, mut found: Reading) {
+    let i = start
+    while i < end {
+        let word = text(t, i)
+        if word == "test" && text(t, i + 1).starts_with("\"") {
+            while i < end && text(t, i) != "{" {
+                i += 1
+            }
+            if i < end {
+                i = after(t, i)
+            }
+        } else if word == "fn" {
+            let body = body_of(t, i, end)
+            if body == NONE {
+                i += 1
+            } else {
+                let first = found.markers.len()
+                let close = t[body].mate
+                block(t, body + 1, close, mut found)
+                found.functions.push(Function {
+                    name: text(t, i + 1).to_owned(), first, last: found.markers.len(), calls: calls(t, body, close)
+                })
+                i = close + 1
+            }
+        } else if word == "const" {
+            let begin = i
+            i += 1
+            while i < end && !starts_statement(t, i, begin) {
+                i = after(t, i)
+            }
+            found.constants.append_move(calls(t, begin, i))
+        } else if word == "layer" || word == "impl" || word == "trait" || word == "service" {
+            let body = body_of(t, i, end)
+            if body == NONE {
+                i += 1
+            } else {
+                if before(t, body) != "=" {
+                    items(t, body + 1, t[body].mate, mut found)
+                }
+                i = after(t, body)
+            }
+        } else {
+            i = after(t, i)
+        }
+    }
+}
+
+/// The names called between two tokens: `twice` in `math.twice(2)`.
+priv fn calls(t: [Token], start: u64, end: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in start..end {
+        let word = text(t, i)
+        let c = byte_at(word, 0)
+        if text(t, i + 1) == "(" && is_word(c) && !is_digit(c) && !is_capital(word) && !names.contains(word) {
+            names.push(word.to_owned())
+        }
+    }
+    names
+}
+
+/// The `{` that opens a definition's body, past `needs { .. }` and the like.
+priv fn body_of(t: [Token], start: u64, end: u64) -> u64 {
+    let i = start + 1
+    while i < end {
+        let word = text(t, i)
+        if word == "{" {
+            if !among(before(t, i), ROWS) && before(t, i) != "ensures" {
+                return i
+            }
+            i = after(t, i)
+            continue
+        }
+        if word == "}" || word == ";" {
+            return NONE
+        }
+        if i > start + 1 && t[i].fresh && among(word, DEFINITIONS) {
+            return NONE
+        }
+        i = after(t, i)
+    }
+    NONE
+}
+
+/// Statements. Each gets a marker unless the one before it was sure to reach it.
+priv fn block(t: [Token], start: u64, end: u64, mut found: Reading) {
+    let marker = NONE
+    let i = start
+    while i < end {
+        if text(t, i) == ";" {
+            i += 1
+            continue
+        }
+        let stop = after(t, i)
+        while stop < end && !starts_statement(t, stop, i) {
+            stop = after(t, stop)
+        }
+        if marker == NONE {
+            marker = mark(t, i, NONE, mut found)
+        }
+        expression(t, i, stop, marker, mut found)
+        for k in i..stop {
+            if among(text(t, k), SPLITS) {
+                marker = NONE
+                break
+            }
+        }
+        i = stop
+    }
+}
+
+priv fn mark(t: [Token], i: u64, close: u64, mut found: Reading) -> u64 {
+    found.markers.push(Marker { at: t[i].at, line: t[i].line, close })
+    found.markers.len() - 1
+}
+
+/// Walks code that belongs to `marker`, and handles nested blocks, arms and closures on their own.
+priv fn expression(t: [Token], start: u64, end: u64, marker: u64, mut found: Reading) {
+    let header = "" // the keyword whose `{` is still to come
+    let i = start
+    while i < end {
+        let word = text(t, i)
+        let last = before(t, i)
+        if !among(word, NOT_OWNED) && !found.markers[marker].lines.contains(t[i].line) {
+            found.markers[marker].lines.push(t[i].line)
+        }
+        if among(word, HEADERS) && last != "." {
+            header = word.to_owned()
+        } else if word == "(" || word == "[" {
+            expression(t, i + 1, t[i].mate, marker, mut found)
+        } else if word == "{" {
+            let close = t[i].mate
+            let pattern = is_pattern(t, i)
+            let closure = closure_body(t, i, close)
+            if last == "provide" || among(last, ROWS) {
+                // Names of layers, services and failures: nothing in here runs.
+            } else if last == "catch" || (header == "match" && !pattern) {
+                arms(t, i + 1, close, mut found)
+                header = ""
+            } else if closure != NONE {
+                block(t, closure, close, mut found)
+            } else if header != "" && !pattern {
+                block(t, i + 1, close, mut found)
+                header = ""
+            } else if among(last, BEFORE_BLOCKS) {
+                block(t, i + 1, close, mut found)
+            } else {
+                expression(t, i + 1, close, marker, mut found) // `Point { .. }`, `all { .. }` or `race { .. }`
+            }
+        }
+        i = if word == "(" || word == "[" || word == "{" { t[i].mate + 1 } else { i + 1 }
+    }
+}
+
+/// `if x is .Note { score, .. } {`: braces in a header that are not its body.
+priv fn is_pattern(t: [Token], i: u64) -> bool {
+    is_capital(before(t, i)) && among(text(t, t[i].mate + 1), ["{", "&&", "||", ")"])
+}
+
+/// The first token after `{ a, b =>`, or NONE when this brace is not a closure.
+priv fn closure_body(t: [Token], i: u64, close: u64) -> u64 {
+    let j = i + 1
+    while j < close && j < i + 40 {
+        let word = text(t, j)
+        if word == "=>" {
+            return j + 1
+        }
+        if word == "(" {
+            j = after(t, j)
+            continue
+        }
+        if !is_word(byte_at(word, 0)) && !among(word, [",", ":", ".", "->", "<", ">", "[", "]"]) {
+            return NONE
+        }
+        if j > i + 1 && t[j].fresh {
+            return NONE
+        }
+        j += 1
+    }
+    NONE
+}
+
+/// The arms of a `match` or a `catch`.
+priv fn arms(t: [Token], first: u64, end: u64, mut found: Reading) {
+    let i = first
+    while i < end {
+        while i < end && text(t, i) != "=>" {
+            i = after(t, i)
+        }
+        i += 1
+        if i >= end {
+            return
+        }
+        let start = i
+        while i < end && text(t, i) != "," && (i == start || !starts_statement(t, i, start)) {
+            i = after(t, i)
+        }
+        if i == start {
+            continue
+        }
+        if text(t, start) == "{" && t[start].mate == i - 1 {
+            block(t, start + 1, i - 1, mut found)
+        } else if text(t, start) != "?" {
+            // `_ => ?` passes a failure on, and is not an expression.
+            let marker = mark(t, start, t[i - 1].end, mut found)
+            expression(t, start, i, marker, mut found)
+        }
+    }
+}

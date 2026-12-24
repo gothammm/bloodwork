@@ -1,0 +1,343 @@
+/// Runs `blood` on the marked copy.
+namespace bloodwork
+
+pub struct Ran { pub ok: bool, pub output: str }
+
+/// What the tests did.
+pub struct Outcome {
+    pub passed: u64 = 0
+    /// Tests that pass, but not with markers in place.
+    pub disturbed: Vec<str> = []
+    /// `name: why` for each test that fails.
+    pub failures: Vec<str> = []
+}
+
+/// One test's result. `why` is empty when it passed.
+pub struct TestResult { pub name: str, pub why: str, pub output: str }
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodwork: $text")
+}
+
+/// Runs `blood` with `args` in `folder`, and returns all that it printed.
+pub fn blood(args: Vec<str>, folder: str) -> Ran needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("blood")
+    for each in args {
+        std.sys.arg(mut cmd, each)
+    }
+    let out = run_command(move cmd, folder)?
+    Ran { ok: out.status is .Code { code: 0 }, output: "${out.stdout}${out.stderr}" }
+}
+
+priv fn run_command(move cmd: std.sys.Command, folder: str) -> std.sys.Output needs { std.sys.Process } fails { Failed } {
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            fail Failed {
+                why: if kind is .NotFound { "`blood` is not on your PATH" } else { "cannot run `blood`: ${std.text.show(kind)}" }
+            }
+        }
+    }
+}
+
+/// The last part of what a command printed, which says what went wrong.
+priv fn tail(output: str) -> str {
+    let text = output.trim()
+    let start = if text.len() > 1500 { text.floor_char_boundary(text.len() - 1500) } else { 0 }
+    text[start..text.len()].clone()
+}
+
+/// Copies the project to `work`, with its locked packages.
+pub fn copy_project(root: str, work: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    copy_folder(root, work) catch {
+        std.sys.IoError { kind, path } => {
+            fail Failed { why: "cannot copy the project: $path: ${std.text.show(kind)}" }
+        }
+    }
+    if std.sys.Fs.exists("$work/package.lock") ?? false {
+        let got = blood(["pkg", "fetch"], work)?
+        if !got.ok {
+            fail Failed { why: "cannot fetch the locked packages:\n${tail(got.output)}" }
+        }
+    }
+}
+
+/// Marks the copy, and leaves out what the compiler refuses until it accepts the rest.
+/// Returns how many places that is.
+pub fn settle(work: str, mut files: Vec<File>) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let dropped: u64 = 0
+    for _ in 0..12 {
+        write_all(work, files, true)?
+        let got = blood(["check", "--all-errors"], work)?
+        if got.ok {
+            return dropped
+        }
+        if dropped == 0 {
+            // Is it the markers, or was the project broken before?
+            write_all(work, files, false)?
+            let original = blood(["check"], work)?
+            if !original.ok {
+                fail Failed { why: "the project does not pass `blood check`:\n${tail(original.output)}" }
+            }
+        }
+        let refused: u64 = 0
+        for place in places(got.output) {
+            refused += drop_refused(mut files, place.path, place.line)
+        }
+        if refused == 0 {
+            fail Failed { why: "the marked copy does not compile, and no marker is to blame:\n${tail(got.output)}" }
+        }
+        dropped += refused
+        say("$refused markers refused by the compiler, trying without them")
+    }
+    fail Failed { why: "gave up removing refused markers" }
+}
+
+/// Which tests to run, and how.
+priv struct Tests {
+    names: Vec<str>
+    /// Each in a process of its own, so that one cannot end another.
+    alone: bool = false
+    /// Stops each test after this many seconds. 0 leaves that to `blood test`.
+    seconds: u64 = 0
+}
+
+priv struct Results { tests: Vec<TestResult>, elapsed_ms: u64 }
+
+priv fn test_results(work: str, tests: Tests) -> Results needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("/usr/bin/env")
+    if tests.alone {
+        std.sys.arg(mut cmd, "BLOOD_TEST_COHORT=0")
+    }
+    for each in ["blood", "--json", "test", "--show-output"] {
+        std.sys.arg(mut cmd, each)
+    }
+    if tests.seconds > 0 {
+        std.sys.arg(mut cmd, "--timeout")
+        std.sys.arg(mut cmd, "${tests.seconds}")
+    }
+    for name in tests.names {
+        std.sys.arg(mut cmd, name)
+    }
+    // Markers can print more than fits in memory that a pipe is read into.
+    let report = "$work.json"
+    cmd.stdout = std.sys.Stream.File { path: report.clone() }
+    let out = run_command(move cmd, work)?
+    let text = std.sys.Fs.read_text(report) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            fail Failed { why: "cannot read what `blood test` reported" }
+        }
+    }
+    for line in text.split("\n") {
+        if line.starts_with("{\"route\"") {
+            let found = results(line) catch {
+                std.json.Bad { .. } => {
+                    fail Failed { why: "cannot read what `blood test` reported" }
+                }
+                _ => ?
+            }
+            return Results { tests: found, elapsed_ms: out.elapsed_ms }
+        }
+    }
+    fail Failed { why: "`blood test` gave no result:\n${tail("$text${out.stderr}")}" }
+}
+
+/// The results in the line of JSON that `blood --json test` prints. Fails when it refused to run
+/// them, such as for a target that does not exist.
+pub fn results(line: str) -> Vec<TestResult> fails { Failed, std.json.Bad } {
+    let doc = std.json.Doc.parse(line)?
+    let out: Vec<TestResult> = []
+    let root = doc.root()
+    if root.get("choices") is .Some(choices) {
+        for i in 0..choices.len() {
+            if choices.at(i) is .Some(each) {
+                out.push(result(each))
+            }
+        }
+    }
+    if out.len() == 0 && root.get("refusals") is .Some(refusals) && refusals.at(0) is .Some(first) {
+        fail Failed { why: "`blood test` refused ${string(first, "name")}: ${string(first, "why")}" }
+    }
+    out
+}
+
+priv fn result(one: std.json.DocNode) -> TestResult {
+    let output = ""
+    let stop = ""
+    if one.get("observation") is .Some(seen) {
+        output = string(seen, "stderr")
+        stop = string(seen, "stop")
+    }
+    let refusal = string(one, "refusal")
+    let cached = if one.get("cached") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    let why = if refusal != "" {
+        refusal
+    } else if stop == "Complete" || cached {
+        ""
+    } else if stop == "" {
+        "no result"
+    } else {
+        lower(stop)
+    }
+    TestResult { name: string(one, "name"), why, output }
+}
+
+priv fn string(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// How `blood test` names a test that it stopped, for printing too much or taking too long.
+const CUT_OFF: str = "gap"
+/// Enough to find every busy marker in a large project, and not enough to run all day.
+const MOST_ROUNDS: u64 = 200
+
+/// Tests to run again, and the markers to place when they do.
+priv struct Round { tests: Vec<str>, ids: Vec<u64> }
+
+/// Runs the tests in the marked copy, and counts what they ran.
+pub fn run_tests(work: str, mut files: Vec<File>, targets: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let out = Outcome {}
+    let suspects: Vec<TestResult> = []
+    for each in test_results(work, Tests { names: targets.clone() })?.tests {
+        count_hits(mut files, each.output)
+        if each.why == "" {
+            out.passed += 1
+        } else {
+            suspects.push(each.clone())
+        }
+    }
+    if suspects.len() == 0 {
+        return out
+    }
+    // Is it the markers? They make a test run natively, where simulated time stands still, and
+    // print so much in a busy loop that the test is stopped. Ask the original code.
+    write_all(work, files, false)?
+    let names: Vec<str> = []
+    for each in suspects {
+        names.push(each.name.clone())
+    }
+    let again = test_results(work, Tests { names })?
+    let cut_off: Vec<str> = []
+    for suspect in suspects {
+        let why = "no result"
+        for each in again.tests {
+            if each.name == suspect.name {
+                why = each.why.clone()
+            }
+        }
+        if why != "" {
+            out.failures.push("${suspect.name}: $why")
+        } else if suspect.why == CUT_OFF {
+            cut_off.push(suspect.name.clone())
+        } else {
+            out.disturbed.push(suspect.name.clone())
+        }
+    }
+    if cut_off.len() > 0 {
+        say("${cut_off.len()} tests were stopped by what their markers print, running them again with fewer")
+        let total = cut_off.len()
+        let disturbed = narrow(work, mut files, move cut_off, 5 + again.elapsed_ms / 1000)?
+        out.passed += total - disturbed.len()
+        out.disturbed.append_move(move disturbed)
+    }
+    out
+}
+
+/// Runs tests that their own markers stopped, again and again, without the markers seen so far.
+/// When that is not enough, halves what is left to find the busy ones. Returns the tests that still
+/// do not finish. Each test gets `seconds`, more than all of them took without markers.
+priv fn narrow(work: str, mut files: Vec<File>, move tests: Vec<str>, seconds: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let disturbed: Vec<str> = []
+    let rounds: Vec<Round> = []
+    add_rounds(mut rounds, move tests, [unseen(files)])
+    let count: u64 = 0
+    loop {
+        let round = rounds.pop() ?? { break }
+        let ids = still_unseen(files, round.ids)
+        if ids.len() == 0 {
+            continue
+        }
+        if count == MOST_ROUNDS {
+            for name in round.tests {
+                add_once(mut disturbed, name)
+            }
+            continue
+        }
+        count += 1
+        place(mut files, ids)
+        write_all(work, files, true)?
+        let left: Vec<str> = []
+        // Being slow is no proof that a marker ran, so the last one gets all the time there is.
+        let limit = if ids.len() == 1 { 0 } else { seconds }
+        for each in test_results(work, Tests { names: round.tests.clone(), alone: true, seconds: limit })?.tests {
+            count_hits(mut files, each.output)
+            if each.why == CUT_OFF {
+                left.push(each.name.clone())
+            } else if each.why != "" {
+                add_once(mut disturbed, each.name)
+            }
+        }
+        if left.len() == 0 {
+            continue
+        }
+        if ids.len() == 1 {
+            hit(mut files, ids[0]) // it alone stopped a test, so it ran
+            continue
+        }
+        let rest = still_unseen(files, ids)
+        if rest.len() * 4 <= ids.len() * 3 || rest.len() < 2 {
+            add_rounds(mut rounds, move left, [rest])
+        } else {
+            let half = rest.len() / 2
+            add_rounds(mut rounds, move left, [rest.slice(0, half), rest.slice(half, rest.len())])
+        }
+    }
+    place_all(mut files)
+    disturbed
+}
+
+/// Adds rounds for each part of the markers. The first test goes through them on its own before the
+/// others: tests share their busy code, so what it finds spares the rest.
+priv fn add_rounds(mut rounds: Vec<Round>, move tests: Vec<str>, parts: Vec<Vec<u64>>) {
+    // The last one added is the first to run.
+    if tests.len() > 1 {
+        for part in parts {
+            rounds.push(Round { tests: tests.slice(1, tests.len()), ids: part.clone() })
+        }
+    }
+    for part in parts {
+        rounds.push(Round { tests: tests.slice(0, 1), ids: part.clone() })
+    }
+}
+
+priv fn still_unseen(files: Vec<File>, ids: Vec<u64>) -> Vec<u64> {
+    let now = unseen(files)
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    // Both are in order.
+    for id in ids {
+        while next < now.len() && now[next] < id {
+            next += 1
+        }
+        if next < now.len() && now[next] == id {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn add_once(mut names: Vec<str>, name: str) {
+    if !names.contains(name) {
+        names.push(name.clone())
+    }
+}
+
+/// `Failed` as `failed`.
+priv fn lower(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.into_str_lossy()
+}

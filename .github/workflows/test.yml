@@ -36,4 +36,11 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Test
-        run: python3 -m unittest discover tests
+        run: |
+          blood check
+          blood test
+
+      - name: Measure itself
+        run: |
+          blood build bloodwork.main --release -o "$RUNNER_TEMP/bloodwork"
+          "$RUNNER_TEMP/bloodwork" src --fail-under 85
