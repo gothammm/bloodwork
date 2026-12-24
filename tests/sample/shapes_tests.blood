@@ -1,0 +1,25 @@
+namespace shapes
+
+test "everything that should run" {
+    provide { Names.Plain } {
+        assert Names.name(2) == "nmany"
+    }
+    assert one_liner(1) == 2
+    assert header_pattern(.Line { from: Point {}, to: Point { x: 7 } }) == 7
+    assert recovered(50) == 100
+    assert chained("a{") == "b}"
+    assert closures([1, 2]).len() == 1
+    assert !never_called_back([])
+    assert loops(9) == 6
+    assert text().len() > 0
+    nothing()
+}
+
+test "simulated time only moves without markers" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let started = std.sys.Clock.now()
+        assert one_liner(1) == 2
+        std.tasks.sleep(std.time.millis(5))?
+        assert std.sys.Clock.now() - started == 5_000_000
+    }
+}

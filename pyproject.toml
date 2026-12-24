@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodwork"
+description = "Test coverage for the Blood language"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dynamic = ["version"]
+
+[project.scripts]
+bloodwork = "bloodwork:main"
+
+[project.urls]
+Source = "https://github.com/gothammm/bloodwork"
+
+[tool.setuptools]
+py-modules = ["bloodwork"]
+
+[tool.setuptools.dynamic]
+version = { attr = "bloodwork.__version__" }

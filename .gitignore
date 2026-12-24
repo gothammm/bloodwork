@@ -1,0 +1,7 @@
+__pycache__/
+.blood/
+.DS_Store
+*.info
+dist/
+build/
+*.egg-info/
