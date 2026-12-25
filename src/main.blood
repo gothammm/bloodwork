@@ -23,7 +23,7 @@ pub struct Options {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    cli.run_as<Options>("bloodwork", "0.2.0") { options => run(options) }
+    cli.run_as<Options>("bloodwork", "0.2.1") { options => run(options) }
 }
 
 /// Measures the project and returns the exit status: 0, 1 when under the limit, or 2 on failure.
