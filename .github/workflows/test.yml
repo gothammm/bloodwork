@@ -7,22 +7,22 @@ on:
 permissions:
   contents: read
 
-# A newer push replaces a run that is still waiting for a Mac.
+# A newer push replaces a run that is still going.
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    runs-on: macos-15 # Apple silicon, which Blood needs
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       BLOOD_VERSION: 0.0.19
       # Some tests build and test a project of their own, which takes these Macs over 30 seconds.
       BLOOD_TEST_TIMEOUT_MS: 180000
-      # The install script at tag v0.0.19, and the macOS arm64 archive it downloads.
+      # The install script at tag v0.0.19, and the Linux x86-64 archive it downloads.
       INSTALLER_SHA256: 2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
-      ARCHIVE_SHA256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+      ARCHIVE_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
     steps:
       - uses: actions/checkout@v5
 
@@ -30,7 +30,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSLO "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
-          echo "$INSTALLER_SHA256  install.sh" | shasum -a 256 -c -
+          echo "$INSTALLER_SHA256  install.sh" | sha256sum -c -
           # The script checks the archive against the release's SHA256SUMS.txt.
           sh install.sh --version "$BLOOD_VERSION"
           # It records the checksum of what it installed. Compare that with the one pinned here.
