@@ -52,7 +52,7 @@ It exits with 0 when all is well, 1 when coverage is under the limit, and 2 when
 ## What the numbers mean
 
 - A line is covered when everything that starts on it ran. In `if n < 2 { fail .Small }`, the line is missed until a test makes it fail.
-- Test blocks, and files named `*_tests.blood`, are not measured.
+- Test blocks, and files named `tests.blood`, `*_tests.blood` or `*_spec.blood`, are not measured.
 - The hits in an LCOV report are the least that a line ran, because markers in busy loops are left out once seen.
 - Percentages are rounded down, so 100% means every line.
 - Covered means that a line ran. It does not mean that a test would notice if it were wrong.

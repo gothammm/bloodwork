@@ -69,7 +69,10 @@ pub fn is_source(path: str) -> bool {
         }
     }
     let name = parts[parts.len() - 1]
-    name != "package.blood" && name != "workspace.blood" && !name.ends_with("_test.blood") && !name.ends_with("_tests.blood")
+    if name == "package.blood" || name == "workspace.blood" || name == "tests.blood" {
+        return false
+    }
+    !name.ends_with("_test.blood") && !name.ends_with("_tests.blood") && !name.ends_with("_spec.blood")
 }
 
 priv fn skipped(name: str) -> bool {

@@ -96,6 +96,7 @@ test "globs match from the end of a path" {
 test "only source files are measured" {
     assert is_source("core/web.blood")
     assert !is_source("core/web_tests.blood") && !is_source("web_test.blood")
+    assert !is_source("core/tests.blood") && !is_source("core/web_spec.blood") && is_source("core/contests.blood")
     assert !is_source("core/package.blood") && !is_source("node_modules/a/web.blood")
 }
 
