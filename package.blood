@@ -2,6 +2,7 @@
 Package {
     name: "bloodwork"
     version: "0.2.1"
+    caps: [.Env, .Fs, .Process, .Stdio]
     entry: "bloodwork.main"
     src: "src"
 }
