@@ -13,7 +13,7 @@ core/router.blood         64    96.8%  54, 58
 core/supervisor.blood     20   100.0%
 ```
 
-Blood is pre-alpha and changes often. Bloodwork is tested on Blood 0.0.19.
+Blood is pre-alpha and changes often. Bloodwork is tested on Blood 0.0.23.
 
 ## Use it
 

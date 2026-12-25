@@ -47,6 +47,12 @@ priv fn tail(output: str) -> str {
     text[start..text.len()].clone()
 }
 
+/// Where `blood` keeps its cache of the copy: beside it, so that it is deleted with it. The default
+/// is a cache for each folder in your home folder, which would stay there after every run.
+priv fn cache(work: str) -> str {
+    "$work.cache"
+}
+
 /// Copies the project to `work`, with its locked packages.
 pub fn copy_project(root: str, work: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
     copy_folder(root, work) catch {
@@ -68,14 +74,14 @@ pub fn settle(work: str, mut files: Vec<File>) -> u64 needs { std.sys.Fs, std.sy
     let dropped: u64 = 0
     for _ in 0..12 {
         write_all(work, files, true)?
-        let got = blood(["check", "--all-errors"], work)?
+        let got = blood(["--db", cache(work), "check", "--all-errors"], work)?
         if got.ok {
             return dropped
         }
         if dropped == 0 {
             // Is it the markers, or was the project broken before?
             write_all(work, files, false)?
-            let original = blood(["check"], work)?
+            let original = blood(["--db", cache(work), "check"], work)?
             if !original.ok {
                 fail Failed { why: "the project does not pass `blood check`:\n${tail(original.output)}" }
             }
@@ -109,7 +115,7 @@ priv fn test_results(work: str, tests: Tests) -> Results needs { std.sys.Fs, std
     if tests.alone {
         std.sys.arg(mut cmd, "BLOOD_TEST_COHORT=0")
     }
-    for each in ["blood", "--json", "test", "--show-output"] {
+    for each in ["blood", "--json", "--db", cache(work), "test", "--show-output"] {
         std.sys.arg(mut cmd, each)
     }
     if tests.seconds > 0 {
