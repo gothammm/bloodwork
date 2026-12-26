@@ -60,7 +60,7 @@ It exits with 0 when all is well, 1 when coverage is under the limit, and 2 when
 ## Limits
 
 - **Simulated time.** Markers make a test run natively, where `Tasks.Deterministic` and `SimClock` do not advance. A test that depends on them can stop early. Bloodwork runs it again without markers, and if it passes, prints a note instead of a failure. What it covers may be undercounted.
-- **Functions that a `const` calls** are not measured. The compiler runs them itself, and it cannot print. They are found by name, so another function with the same name is left out too.
+- **Functions that a `const` calls** are not measured. The compiler runs them itself, and it cannot print. They are found by name, in tests and excluded files too. A method of another type with the same name is left out as well.
 - **Speed.** Expect a run to take a few times longer than `blood test`, because the copy is compiled from scratch. Tests with busy loops take minutes: each round compiles again.
 - **Links** are copied, but the files behind them are not measured.
 - **Stopping it with Ctrl-C** leaves its copy in the temporary folder.

@@ -48,20 +48,32 @@ pub fn File.marked(file: File) -> str {
 /// Leaves out what `const` values run, directly or not, and returns how many places that is.
 ///
 /// The compiler works constants out itself, and it cannot print. `blood check` does not notice.
-/// This goes by name alone, so a function that shares its name with one of these is left out too.
-pub fn drop_constants(mut files: Vec<File>) -> u64 {
+/// This goes by name, without knowing types, so a method that shares its name with one of these is
+/// left out too.
+/// `others` are the files that are not measured, such as tests: their constants count as well.
+pub fn drop_constants(mut files: Vec<File>, others: Vec<Reading>) -> u64 {
     let names: Vec<str> = []
     for file in files {
         add_new(mut names, file.reading.constants)
+    }
+    for other in others {
+        add_new(mut names, other.constants)
     }
     let dropped: u64 = 0
     let next: u64 = 0
     while next < names.len() {
         let name = names[next].clone()
         next += 1
+        for other in others {
+            for function in other.functions {
+                if function.names.contains(name) {
+                    add_new(mut names, function.calls)
+                }
+            }
+        }
         for f in 0..files.len() {
             for k in 0..files[f].reading.functions.len() {
-                if files[f].reading.functions[k].name != name {
+                if !files[f].reading.functions[k].names.contains(name) {
                     continue
                 }
                 add_new(mut names, files[f].reading.functions[k].calls)

@@ -86,6 +86,20 @@ test "functions that constants call are left out" {
     }
 }
 
+test "functions that a test's constants call are left out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let code = "pub struct Twice { pub n: u64 }\n\npub fn Twice.double<A, B>(n: u64) -> u64 {\n    n * 2\n}\n\npub fn one() -> u64 {\n    1\n}\n\npub struct Other { pub n: u64 }\n\npub fn Other.double(o: Other) -> u64 {\n    o.n\n}\n"
+        let tests = "fn eight() -> u64 {\n    Twice.double<str, Vec<Vec<str>>>(4)\n}\n\nconst EIGHT: u64 = eight()\n\ntest \"eight is eight\" {\n    assert EIGHT == 8\n    assert one() == 1\n    assert Other { n: 3 }.double() == 3\n}\n"
+        let root = project(folder, code, tests)?
+        let seen = measured(["--root", root])
+        assert seen.code == 0
+        assert seen.err.contains("1 of 3 places could not be measured")
+        assert seen.out.contains("100.0%")
+    }
+}
+
 test "a busy loop does not hide what a test runs" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
         let folder = std.r#test.TempDir.with_prefix("bloodwork-test")?

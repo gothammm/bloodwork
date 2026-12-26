@@ -39,7 +39,14 @@ priv fn unreadable(path: str, error: std.sys.IoError) -> Failed {
     Failed { why: "cannot read $path: ${std.text.show(error.kind)}" }
 }
 
-/// Adds every `.blood` file under `inside`. Links are left alone: they may lead out of the project.
+/// Every `.blood` file of the project, tests included, outside the folders that are never measured.
+pub fn every_file(root: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let found: Vec<str> = []
+    walk(root, "", mut found)?
+    found
+}
+
+/// Adds every `.blood` file under `inside`, except in folders that are never measured. Links are left alone: they may lead out of the project.
 priv fn walk(root: str, inside: str, mut found: Vec<str>) needs { std.sys.Fs } fails { Failed } {
     let folder = if inside == "" { root.clone() } else { "$root/$inside" }
     let entries = std.sys.Fs.list(folder) catch { e => { fail unreadable(folder, e) } }
@@ -48,7 +55,9 @@ priv fn walk(root: str, inside: str, mut found: Vec<str>) needs { std.sys.Fs } f
         let path = if inside == "" { entry.name.clone() } else { "$inside/${entry.name}" }
         match entry.kind {
             .Dir => {
-                walk(root, path, mut found)?
+                if !skipped(entry.name) {
+                    walk(root, path, mut found)?
+                }
             }
             .File => {
                 if path.ends_with(".blood") {

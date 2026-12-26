@@ -87,7 +87,7 @@ priv fn measure(options: Options, temp: str) -> u8 needs { std.sys.Fs, std.sys.P
         fail Failed { why: "found no functions to measure" }
     }
     let work = "$temp/${std.path.file_name(root) ?? "project"}"
-    let dropped = drop_constants(mut files)
+    let dropped = drop_constants(mut files, unmeasured(root, files)?)
     copy_project(root, work)?
     dropped += settle(work, mut files)?
     let outcome = run_tests(work, mut files, options.tests)?
@@ -152,6 +152,20 @@ priv fn open(root: str, options: Options) -> Vec<File> needs { std.sys.Fs } fail
         }
     }
     files
+}
+
+/// Reads the rest of the project. A file that cannot be read has nothing to say here, and the
+/// compiler reports it if it matters.
+priv fn unmeasured(root: str, files: Vec<File>) -> Vec<Reading> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Reading> = []
+    for path in every_file(root)? {
+        if files.any({ file => file.path == path }) {
+            continue
+        }
+        let src = std.sys.Fs.read_text("$root/$path") ?? continue
+        out.push(read(src) ?? continue)
+    }
+    out
 }
 
 priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
