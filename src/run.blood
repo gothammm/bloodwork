@@ -192,8 +192,12 @@ priv fn string(node: std.json.DocNode, key: str) -> str {
     if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" }
 }
 
-/// How `blood test` names a test that it stopped, for printing too much or taking too long.
-const CUT_OFF: str = "gap"
+/// Whether `blood test` stopped a test for printing too much ("gap") or taking too long ("timeout",
+/// which was "gap" too before Blood 0.0.26).
+priv fn is_cut_off(why: str) -> bool {
+    why == "gap" || why == "timeout"
+}
+
 /// Enough to find every busy marker in a large project, and not enough to run all day.
 const MOST_ROUNDS: u64 = 200
 
@@ -233,7 +237,7 @@ pub fn run_tests(work: str, mut files: Vec<File>, targets: Vec<str>) -> Outcome 
         }
         if why != "" {
             out.failures.push("${suspect.name}: $why")
-        } else if suspect.why == CUT_OFF {
+        } else if is_cut_off(suspect.why) {
             cut_off.push(suspect.name.clone())
         } else {
             out.disturbed.push(suspect.name.clone())
@@ -277,7 +281,7 @@ priv fn narrow(work: str, mut files: Vec<File>, move tests: Vec<str>, seconds: u
         let limit = if ids.len() == 1 { 0 } else { seconds }
         for each in test_results(work, Tests { names: round.tests.clone(), alone: true, seconds: limit })?.tests {
             count_hits(mut files, each.output)
-            if each.why == CUT_OFF {
+            if is_cut_off(each.why) {
                 left.push(each.name.clone())
             } else if each.why != "" {
                 add_once(mut disturbed, each.name)
