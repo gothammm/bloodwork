@@ -219,8 +219,8 @@ pub fn run_tests(work: str, mut files: Vec<File>, targets: Vec<str>) -> Outcome 
     if suspects.len() == 0 {
         return out
     }
-    // Is it the markers? They make a test run natively, where simulated time stands still, and
-    // print so much in a busy loop that the test is stopped. Ask the original code.
+    // Is it the markers? They make a test run natively, and print so much in a busy loop that the
+    // test is stopped. Ask the original code.
     write_all(work, files, false)?
     let names: Vec<str> = []
     for each in suspects {

@@ -15,7 +15,7 @@ test "everything that should run" {
     nothing()
 }
 
-test "simulated time only moves without markers" {
+test "simulated time moves with markers in place" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let started = std.sys.Clock.now()
         assert one_liner(1) == 2

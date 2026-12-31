@@ -53,7 +53,7 @@ test "the sample misses exactly the lines marked miss" {
         assert got == want
         assert seen.code == 1 // under 99%
         assert seen.err.contains("71.7% is under the required 99")
-        assert seen.err.contains("simulated time only moves without markers` passes")
+        assert !seen.err.contains("undercounted") // simulated time moves in marked code too
         assert seen.err.contains("2 tests passed")
         assert std.sys.Fs.read_text(badge)?.contains("\"71.7%\"")
         assert std.sys.Fs.read_text("$root/shapes.blood")? == before
